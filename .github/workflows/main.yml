@@ -1,0 +1,185 @@
+name: RDP
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration_minutes:
+        description: "Minutos de vida de la sesión (1-350)"
+        required: false
+        default: "350"
+
+permissions:
+  contents: read
+
+# Solo una sesión a la vez: si lanzas otra, la anterior se cancela
+concurrency:
+  group: rdp-session
+  cancel-in-progress: true
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 355
+
+    steps:
+      - name: Preflight checks
+        shell: pwsh
+        env:
+          TS_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:TS_KEY)) {
+            Write-Error "Falta el secret TAILSCALE_AUTH_KEY (Settings > Secrets and variables > Actions)."
+            exit 1
+          }
+          $mins = [int]"${{ inputs.duration_minutes }}"
+          if ($mins -lt 1 -or $mins -gt 350) {
+            Write-Error "duration_minutes debe estar entre 1 y 350."
+            exit 1
+          }
+          Write-Host "Duracion solicitada: $mins min"
+
+      - name: Configure Core RDP Settings
+        shell: pwsh
+        run: |
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+                           -Name 'fDenyTSConnections' -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                           -Name 'UserAuthentication' -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                           -Name 'SecurityLayer' -Value 0 -Force
+
+          netsh advfirewall firewall delete rule name="RDP-Tailscale" 2>$null | Out-Null
+          $global:LASTEXITCODE = 0
+
+          # Solo alcanzable desde el rango CGNAT de Tailscale, nunca desde Internet
+          netsh advfirewall firewall add rule name="RDP-Tailscale" `
+            dir=in action=allow protocol=TCP localport=3389 remoteip=100.64.0.0/10 profile=any
+          if ($LASTEXITCODE -ne 0) { Write-Error "No se pudo crear la regla de firewall"; exit 1 }
+
+          Restart-Service -Name TermService -Force -ErrorAction SilentlyContinue
+
+      - name: Create RDP User with Secure Password
+        shell: pwsh
+        run: |
+          $charSet = @{
+              Upper   = [char[]](65..90)
+              Lower   = [char[]](97..122)
+              Number  = [char[]](48..57)
+              Special = ([char[]](33..47) + [char[]](58..64) +
+                         [char[]](91..96) + [char[]](123..126))
+          }
+          $raw = @()
+          $raw += $charSet.Upper   | Get-Random -Count 4
+          $raw += $charSet.Lower   | Get-Random -Count 4
+          $raw += $charSet.Number  | Get-Random -Count 4
+          $raw += $charSet.Special | Get-Random -Count 4
+          $password = -join ($raw | Sort-Object { Get-Random })
+
+          # Ocultar la contrasena en los logs a partir de aqui
+          Write-Host "::add-mask::$password"
+
+          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+          New-LocalUser -Name "RDP" -Password $securePass `
+            -AccountNeverExpires -PasswordNeverExpires -ErrorAction Stop
+          Add-LocalGroupMember -Group "Administrators" -Member "RDP"
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP"
+
+          if (-not (Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue)) {
+            Write-Error "Creacion de usuario fallida"; exit 1
+          }
+
+          # Credenciales para artifact y para el resumen
+          $credFile = Join-Path $env:GITHUB_WORKSPACE "rdp-creds.txt"
+          "Usuario : RDP`nPassword: $password" | Out-File -FilePath $credFile -Encoding utf8
+
+          "RDP_PASSWORD=$password" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "RDP_CRED_FILE=$credFile" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Install Tailscale
+        shell: pwsh
+        run: |
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $installerPath = Join-Path $env:TEMP "tailscale.msi"
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+          $p = Start-Process msiexec.exe `
+                -ArgumentList "/i","`"$installerPath`"","/quiet","/norestart" `
+                -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Write-Error "MSI salio con codigo $($p.ExitCode)"; exit 1 }
+          Remove-Item $installerPath -Force -ErrorAction SilentlyContinue
+
+      - name: Establish Tailscale Connection
+        shell: pwsh
+        env:
+          TS_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+        run: |
+          $ts = Join-Path $env:ProgramFiles "Tailscale\tailscale.exe"
+          $hostname = "gh-runner-${{ github.run_id }}-${{ github.run_attempt }}"
+
+          # --ephemeral: el nodo se borra solo del tailnet al caer
+          & $ts up --authkey=$env:TS_KEY --hostname=$hostname --ephemeral
+          if ($LASTEXITCODE -ne 0) { Write-Error "tailscale up fallo"; exit 1 }
+
+          $tsIP = $null
+          for ($i = 0; $i -lt 12 -and -not $tsIP; $i++) {
+            Start-Sleep -Seconds 5
+            $tsIP = (& $ts ip -4 | Select-Object -First 1)
+          }
+          $tsIP = "$tsIP".Trim()
+          if ([string]::IsNullOrWhiteSpace($tsIP)) { Write-Error "Sin IP de Tailscale"; exit 1 }
+
+          "TAILSCALE_IP=$tsIP" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Verify RDP Accessibility
+        shell: pwsh
+        run: |
+          $r = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389 -WarningAction SilentlyContinue
+          if (-not $r.TcpTestSucceeded) { Write-Error "TCP 3389 no responde"; exit 1 }
+          Write-Host "TCP 3389 OK en $env:TAILSCALE_IP"
+
+      - name: Publish connection info
+        shell: pwsh
+        run: |
+          $summary = @"
+          ### Sesion RDP lista
+
+          | Campo | Valor |
+          |---|---|
+          | Host | ``$env:TAILSCALE_IP`` |
+          | Usuario | ``RDP`` |
+          | Password | descargala del artifact **rdp-creds** |
+
+          Duracion: ${{ inputs.duration_minutes }} min. Cancela el workflow al terminar.
+          "@
+          $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: Upload credentials artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rdp-creds
+          path: ${{ github.workspace }}/rdp-creds.txt
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Maintain Connection
+        shell: pwsh
+        timeout-minutes: 350
+        run: |
+          $mins = [int]"${{ inputs.duration_minutes }}"
+          $end  = (Get-Date).AddMinutes($mins)
+          Write-Host "Host $env:TAILSCALE_IP | usuario RDP | fin $($end.ToString('s'))"
+          while ((Get-Date) -lt $end) {
+            Write-Host "[$(Get-Date -f s)] activo, faltan $([int]($end - (Get-Date)).TotalMinutes) min"
+            Start-Sleep -Seconds 300
+          }
+          Write-Host "Tiempo cumplido, cerrando."
+
+      - name: Cleanup Tailscale
+        if: always()
+        shell: pwsh
+        run: |
+          $ts = Join-Path $env:ProgramFiles "Tailscale\tailscale.exe"
+          if (Test-Path $ts) {
+            & $ts down 2>$null
+            & $ts logout 2>$null
+          }
+          Write-Host "Nodo retirado del tailnet."
